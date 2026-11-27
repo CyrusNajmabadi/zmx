@@ -21,6 +21,9 @@ pub const HistoryFormat = util.HistoryFormat;
 pub const SessionEntry = util.SessionEntry;
 
 pub const CreateOptions = struct {
+    /// Optional capability definitions to add when creating a new daemon.
+    /// Always-active capabilities are included automatically before these additions.
+    optional_capabilities: []const Cfg.CapabilityDefinition = &.{},
     command: ?[]const []const u8 = null,
     cwd: ?[]const u8 = null,
     shell: ?[]const u8 = null,
@@ -30,6 +33,8 @@ pub const CreateOptions = struct {
 };
 
 pub const AttachOptions = struct {
+    /// See 'CreateOptions.optional_capabilities'
+    optional_capabilities: []const Cfg.CapabilityDefinition = &.{},
     command: ?[]const []const u8 = null,
     cwd: ?[]const u8 = null,
     shell: ?[]const u8 = null,
@@ -38,7 +43,10 @@ pub const AttachOptions = struct {
 };
 
 pub const RunOptions = struct {
+    /// See 'CreateOptions.optional_capabilities'
+    optional_capabilities: []const Cfg.CapabilityDefinition = &.{},
     detached: bool = false,
+    vt: bool = false,
     cwd: ?[]const u8 = null,
     shell: ?[]const u8 = null,
     stdin_bytes: ?[]const u8 = null,
@@ -60,7 +68,7 @@ pub fn create(alloc: Allocator, io: Io, name: []const u8, opts: CreateOptions) !
     const sesh = try socket.getSeshName(alloc, name);
     defer alloc.free(sesh);
 
-    var cfg = try Cfg.init(alloc, io);
+    var cfg = try Cfg.initWithOptionalCapabilities(alloc, io, opts.optional_capabilities);
     defer cfg.deinit(alloc);
 
     const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
@@ -124,7 +132,13 @@ pub fn attach(alloc: Allocator, io: Io, name: []const u8, opts: AttachOptions) !
     signal.ignoreSigpipe();
     const cur_sesh = socket.getSeshNameFromEnv();
     if (cur_sesh.len > 0) {
-        var cfg = try Cfg.init(alloc, io);
+        // Switching sessions sends only a name to the attached client. It cannot
+        // carry a new capability selection, so reject one before requesting a switch.
+        if (opts.optional_capabilities.len != 0) {
+            return error.CapabilitiesRequireDirectAttach;
+        }
+
+        var cfg = try Cfg.initWithOptionalCapabilities(alloc, io, opts.optional_capabilities);
         defer cfg.deinit(alloc);
         const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, cur_sesh);
         defer alloc.free(socket_path);
@@ -142,7 +156,7 @@ pub fn attach(alloc: Allocator, io: Io, name: []const u8, opts: AttachOptions) !
     const sesh = try socket.getSeshName(alloc, name);
     defer alloc.free(sesh);
 
-    var cfg = try Cfg.init(alloc, io);
+    var cfg = try Cfg.initWithOptionalCapabilities(alloc, io, opts.optional_capabilities);
     defer cfg.deinit(alloc);
 
     const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
@@ -193,8 +207,17 @@ pub fn attach(alloc: Allocator, io: Io, name: []const u8, opts: AttachOptions) !
         .detach => return,
         .switch_session => {
             if (looper.session_name) |target_name| {
+                // When `zmx attach <target>` moves this terminal to another
+                // session, leave raw mode so Ctrl C sends SIGINT instead of
+                // ordinary input. The user can then stop this client if
+                // connecting to the target session stalls.
+                if (stdin_is_tty) {
+                    _ = cross.tcsetattr(lib_posix.STDIN_FILENO, cross.TCSAFLUSH, &orig_termios);
+                }
                 _ = lib_posix.write(lib_posix.STDOUT_FILENO, restore_seq) catch {};
                 var new_opts = opts;
+                new_opts.labels = null;
+                new_opts.command = null;
                 if (looper.cwd) |new_cwd| new_opts.cwd = new_cwd;
                 return attach(alloc, io, target_name, new_opts);
             }
@@ -289,11 +312,35 @@ pub fn kill(alloc: Allocator, io: Io, name: []const u8, opts: KillOptions) !Kill
     return .killed;
 }
 
+fn skipCommandEcho(bytes: []const u8, first_line: *bool) []const u8 {
+    if (!first_line.*) return bytes;
+    const nl = std.mem.indexOfScalar(u8, bytes, '\n') orelse return bytes[bytes.len..];
+    first_line.* = false;
+    return bytes[nl + 1 ..];
+}
+
+test "command echo split across reads" {
+    const input = "make; echo ZMX_TASK_COMPLETED:abcd:$?\r\n\x1b[33mwarning\x1b[0m\r\n";
+    const expected = "\x1b[33mwarning\x1b[0m\r\n";
+    for (1..input.len + 1) |chunk_size| {
+        var first_line = true;
+        var output: std.ArrayList(u8) = .empty;
+        defer output.deinit(std.testing.allocator);
+        var offset: usize = 0;
+        while (offset < input.len) {
+            const end = @min(offset + chunk_size, input.len);
+            try output.appendSlice(std.testing.allocator, skipCommandEcho(input[offset..end], &first_line));
+            offset = end;
+        }
+        try std.testing.expectEqualStrings(expected, output.items);
+    }
+}
+
 fn tailInternal(
     alloc: Allocator,
     client_socket_fds: []const i32,
     detached: bool,
-    is_run_cmd: bool,
+    mode: enum { tail, run, run_vt },
     writer: ?*Io.Writer,
 ) !u8 {
     var poll_fds = try std.ArrayList(lib_posix.pollfd).initCapacity(alloc, client_socket_fds.len + 1);
@@ -359,24 +406,18 @@ fn tailInternal(
                         .Output => {
                             if (msg.payload.len > 0) {
                                 var payload = msg.payload;
-                                if (!detached and is_run_cmd and is_first_line) {
-                                    if (std.mem.indexOfScalar(u8, payload, '\n')) |nl| {
-                                        is_first_line = false;
-                                        payload = payload[nl + 1 ..];
-                                    } else {
-                                        is_first_line = false;
-                                        payload = payload[payload.len..];
-                                    }
+                                if (!detached and mode != .tail) {
+                                    payload = skipCommandEcho(payload, &is_first_line);
                                 }
 
                                 if (payload.len > 0) {
-                                    const plain = util.stripAnsi(alloc, payload) catch continue;
-                                    defer alloc.free(plain);
-                                    if (plain.len > 0) {
+                                    const output = if (mode == .run_vt) payload else util.stripAnsi(alloc, payload) catch continue;
+                                    defer if (mode != .run_vt) alloc.free(output);
+                                    if (output.len > 0) {
                                         if (writer) |w| {
-                                            try w.writeAll(plain);
+                                            try w.writeAll(output);
                                         } else {
-                                            try out_buf.appendSlice(alloc, plain);
+                                            try out_buf.appendSlice(alloc, output);
                                         }
                                     }
                                 }
@@ -432,7 +473,7 @@ pub fn run(
     const sesh = try socket.getSeshName(alloc, name);
     defer alloc.free(sesh);
 
-    var cfg = try Cfg.init(alloc, io);
+    var cfg = try Cfg.initWithOptionalCapabilities(alloc, io, opts.optional_capabilities);
     defer cfg.deinit(alloc);
 
     const socket_path = try socket.getSocketPath(alloc, cfg.socket_dir, sesh);
@@ -497,7 +538,7 @@ pub fn run(
     };
 
     const fds = [_]i32{client_sock};
-    return tailInternal(alloc, &fds, opts.detached, true, opts.output_writer);
+    return tailInternal(alloc, &fds, opts.detached, if (opts.vt) .run_vt else .run, opts.output_writer);
 }
 
 /// Wait for one or more task-mode sessions to complete and return aggregate exit code.
@@ -617,9 +658,10 @@ pub fn tail(alloc: Allocator, io: Io, names: []const []const u8, writer: ?*Io.Wr
         defer alloc.free(socket_path);
         const sock = try socket.sessionConnect(socket_path);
         try fds.append(alloc, sock);
+        try ipc.send(sock, .Tail, "");
     }
 
-    return tailInternal(alloc, fds.items, false, false, writer);
+    return tailInternal(alloc, fds.items, false, .tail, writer);
 }
 
 /// Send raw input bytes to a session's PTY (fire-and-forget, like `zmx send`).
@@ -712,13 +754,19 @@ pub fn write(alloc: Allocator, io: Io, name: []const u8, remote_path: []const u8
     var sb = try ipc.SocketBuffer.init(alloc);
     defer sb.deinit();
 
-    const n = sb.read(result.fd) catch return error.ReadFailed;
-    if (n == 0) return error.ConnectionClosed;
+    // The Ack comes once the file is written, or the daemon gives up; session
+    // output arrives meanwhile.
+    while (true) {
+        const n = sb.read(result.fd) catch return error.ReadFailed;
+        if (n == 0) return error.ConnectionClosed;
 
-    while (sb.next()) |msg| {
-        if (msg.header.tag == .Ack) return;
+        while (sb.next()) |msg| {
+            if (msg.header.tag != .Ack) continue;
+            if (msg.payload.len == 0 or msg.payload[0] == 0) return;
+            if (msg.payload[0] == 255) return error.WriteAlreadyRunning;
+            return error.WriteFailed;
+        }
     }
-    return error.NoAckReceived;
 }
 
 /// Fetch session scrollback with optional row count.
