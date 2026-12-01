@@ -4,7 +4,9 @@ const Allocator = std.mem.Allocator;
 const SessionMetadata = @import("session_metadata.zig");
 
 // Every daemon runs these handlers in field order.
-const States = struct { working_directory: @import("capabilities/working_directory.zig") };
+const States = struct {
+    working_directory: @import("capabilities/working_directory.zig"),
+};
 
 pub fn initMetadata(metadata: *SessionMetadata, initial_directory: ?[]const u8) void {
     inline for (@typeInfo(States).@"struct".field_types) |T| {
