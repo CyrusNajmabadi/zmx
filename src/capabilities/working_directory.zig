@@ -2,8 +2,9 @@
 //! used for session listings and new sessions, and replays the reported
 //! directory on reconnect and in VT history.
 //!
-//! OSC 7 identifies a directory with a URI such as `file://host/path`.
-//! zmx keeps the host for display, but only opens directories on this machine.
+//! Reports can name directories on another host, for example inside SSH.
+//! zmx displays that location, but only uses directories on the daemon's
+//! own host when starting new sessions.
 //!
 //! https://ghostty.org/docs/vt/osc/7
 const std = @import("std");
