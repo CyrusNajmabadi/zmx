@@ -5,7 +5,10 @@ const WorkingDirectory = @import("capabilities/working_directory.zig");
 pub const Directory = WorkingDirectory.Directory;
 
 // Every daemon runs these handlers in field order.
-const States = struct { working_directory: WorkingDirectory };
+const States = struct {
+    working_directory: WorkingDirectory,
+    program_status: @import("capabilities/program_status.zig") = .{},
+};
 
 /// Event data is borrowed until 'observe' returns.
 pub const Event = union(enum) {
@@ -229,5 +232,6 @@ test "a failed handler restore preserves queued output and later snapshots" {
 
 test {
     _ = @import("capabilities/test.zig");
+    _ = @import("capabilities/program_status_test.zig");
     _ = @import("capabilities/working_directory_test.zig");
 }
