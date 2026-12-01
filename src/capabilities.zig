@@ -1,11 +1,16 @@
 const std = @import("std");
 const ghostty = @import("ghostty-vt");
 const Allocator = std.mem.Allocator;
-const WorkingDirectory = @import("capabilities/working_directory.zig");
-pub const Directory = WorkingDirectory.Directory;
+const SessionMetadata = @import("session_metadata.zig");
 
 // Every daemon runs these handlers in field order.
-const States = struct { working_directory: WorkingDirectory };
+const States = struct { working_directory: @import("capabilities/working_directory.zig") };
+
+pub fn initMetadata(metadata: *SessionMetadata, initial_directory: ?[]const u8) void {
+    inline for (@typeInfo(States).@"struct".field_types) |T| {
+        if (@hasDecl(T, "initMetadata")) T.initMetadata(metadata, initial_directory);
+    }
+}
 
 /// Event data is borrowed until 'observe' returns.
 pub const Event = union(enum) {
@@ -46,8 +51,8 @@ pub const Session = struct {
     alloc: Allocator,
     states: States,
 
-    pub fn init(alloc: Allocator, directory: *Directory) Session {
-        return .{ .alloc = alloc, .states = .{ .working_directory = .{ .directory = directory } } };
+    pub fn init(alloc: Allocator, metadata: *SessionMetadata) Session {
+        return .{ .alloc = alloc, .states = .{ .working_directory = .{ .metadata = metadata } } };
     }
 
     pub fn deinit(self: *Session) void {

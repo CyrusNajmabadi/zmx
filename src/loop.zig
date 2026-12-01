@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const terminal = @import("terminal.zig");
 const ghostty_vt = terminal.ghostty_vt;
 const capabilities = @import("capabilities.zig");
+const SessionMetadata = @import("session_metadata.zig");
 
 /// clientLoop sends ipc commands to its corresponding daemon.  It uses poll() as its non-blocking
 /// mechanism. It will send stdin to the daemon and receive stdout from the daemon.
@@ -266,7 +267,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
     var term = try initTerminal(gpa, io, init_size, daemon.cfg);
     defer term.deinit(gpa);
 
-    var capability_session = capabilities.Session.init(gpa, &daemon.cwd);
+    var capability_session = capabilities.Session.init(gpa, &daemon.metadata);
     defer capability_session.deinit();
 
     var vt_stream = capabilities.initStream(&term, &capability_session, daemon.capabilityReplies());
@@ -664,7 +665,7 @@ pub const Daemon = struct {
     running: bool = true,
     pid: i32 = undefined,
     command: ?[]const []const u8 = null,
-    cwd: capabilities.Directory = .{},
+    metadata: SessionMetadata = .{},
     has_pty_output: bool = false,
     created_at: u64, // unix timestamp (ns)
     is_task_mode: bool = false, // flag for when session is run as a task
@@ -822,15 +823,15 @@ pub const Daemon = struct {
         const cmd = try daemonize.createCmdZ(self.shell, self.is_task_mode, self.command);
 
         // A remote working directory cannot be opened on this machine.
-        std.log.info("checking pwd={s} path={s}", .{ self.cwd.uri, self.cwd.local_path });
-        if (self.cwd.local_path.len > 0) {
-            const pwd_dir = std.Io.Dir.openDirAbsolute(io, self.cwd.local_path, .{}) catch |err| blk: {
-                std.log.warn("failed to open dir={s} err={s}", .{ self.cwd.local_path, @errorName(err) });
+        std.log.info("checking pwd={s} path={s}", .{ self.metadata.directory_uri, self.metadata.local_directory });
+        if (self.metadata.local_directory.len > 0) {
+            const pwd_dir = std.Io.Dir.openDirAbsolute(io, self.metadata.local_directory, .{}) catch |err| blk: {
+                std.log.warn("failed to open dir={s} err={s}", .{ self.metadata.local_directory, @errorName(err) });
                 break :blk null;
             };
             if (pwd_dir) |pdir| {
                 defer std.Io.Dir.close(pdir, io);
-                std.log.info("set directory dir={s}", .{self.cwd.local_path});
+                std.log.info("set directory dir={s}", .{self.metadata.local_directory});
                 try std.process.setCurrentDir(io, pdir);
             }
         }
@@ -998,12 +999,12 @@ pub const Daemon = struct {
                 // in the right directory. A remote cwd is left out: it names no
                 // directory here, so the new session is better off with the
                 // attaching client's own cwd than with a path it cannot enter.
-                if (self.cwd.uri.len > 0 and self.cwd.local_path.len > 0) {
-                    var payload = gpa.alloc(u8, session_name.len + 1 + self.cwd.uri.len) catch return;
+                if (self.metadata.directory_uri.len > 0 and self.metadata.local_directory.len > 0) {
+                    var payload = gpa.alloc(u8, session_name.len + 1 + self.metadata.directory_uri.len) catch return;
                     defer gpa.free(payload);
                     @memcpy(payload[0..session_name.len], session_name);
                     payload[session_name.len] = '\n';
-                    @memcpy(payload[session_name.len + 1 ..], self.cwd.uri);
+                    @memcpy(payload[session_name.len + 1 ..], self.metadata.directory_uri);
                     ipc.appendMessage(gpa, &client.write_buf, .Switch, payload) catch |err| {
                         std.log.warn(
                             "failed to buffer terminal state for client err={s}",
@@ -1227,8 +1228,8 @@ pub const Daemon = struct {
             }
         }
 
-        info.cwd_len = @intCast(@min(self.cwd.uri.len, ipc.MAX_CWD_LEN));
-        @memcpy(info.cwd[0..info.cwd_len], self.cwd.uri[0..info.cwd_len]);
+        info.cwd_len = @intCast(@min(self.metadata.directory_uri.len, ipc.MAX_CWD_LEN));
+        @memcpy(info.cwd[0..info.cwd_len], self.metadata.directory_uri[0..info.cwd_len]);
 
         try ipc.appendMessage(gpa, &client.write_buf, .Info, std.mem.asBytes(&info));
         client.has_pending_output = true;
@@ -1769,7 +1770,7 @@ test "handleInit queues the saved screen before capability restoration and unfin
     var term = try initTerminal(alloc, std.testing.io, .{ .cols = 80, .rows = 24 }, &cfg);
     defer term.deinit(alloc);
 
-    var host = capabilities.Session.init(alloc, &daemon.cwd);
+    var host = capabilities.Session.init(alloc, &daemon.metadata);
     defer host.deinit();
 
     var stream = capabilities.initStream(&term, &host, daemon.capabilityReplies());

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Session = @import("test_session.zig").Session;
+const capabilities = @import("../capabilities.zig");
 const alloc = std.testing.allocator;
 
 test "OSC 7 restores the latest directory without a NUL sentinel" {
@@ -38,13 +39,13 @@ test "OSC 7 waits for the whole message across every split" {
             const accepted_at = message.len - terminator.len + 1;
             if (split < accepted_at) {
                 try std.testing.expect(session.term.getPwd() == null);
-                try std.testing.expectEqualStrings("", session.directory.uri);
+                try std.testing.expectEqualStrings("", session.metadata.directory_uri);
             }
 
             session.stream.nextSlice(message[split..]);
             try std.testing.expectEqualStrings("file://localhost/tmp", session.term.getPwd().?);
-            try std.testing.expectEqualStrings("file://localhost/tmp", session.directory.uri);
-            try std.testing.expectEqualStrings("/tmp", session.directory.local_path);
+            try std.testing.expectEqualStrings("file://localhost/tmp", session.metadata.directory_uri);
+            try std.testing.expectEqualStrings("/tmp", session.metadata.local_directory);
             const restored = try session.snapshot();
             defer alloc.free(restored);
 
@@ -76,20 +77,20 @@ test "directory metadata starts from the launch path and follows accepted termin
     try session.init();
     defer session.deinit();
 
-    session.directory.update("/tmp/launch directory");
-    try std.testing.expect(std.mem.endsWith(u8, session.directory.uri, "/tmp/launch%20directory"));
-    try std.testing.expectEqualStrings("/tmp/launch directory", session.directory.local_path);
+    capabilities.initMetadata(&session.metadata, "/tmp/launch directory");
+    try std.testing.expect(std.mem.endsWith(u8, session.metadata.directory_uri, "/tmp/launch%20directory"));
+    try std.testing.expectEqualStrings("/tmp/launch directory", session.metadata.local_directory);
     const before_report = try session.snapshot();
     defer alloc.free(before_report);
     try std.testing.expectEqualStrings("", before_report);
 
     session.stream.nextSlice("\x1b]7;file://localhost/tmp/new%20directory\x07");
-    try std.testing.expectEqualStrings("file://localhost/tmp/new%20directory", session.directory.uri);
-    try std.testing.expectEqualStrings("/tmp/new directory", session.directory.local_path);
+    try std.testing.expectEqualStrings("file://localhost/tmp/new%20directory", session.metadata.directory_uri);
+    try std.testing.expectEqualStrings("/tmp/new directory", session.metadata.local_directory);
 
     session.stream.nextSlice("\x1b]7;file://some-remote-box/home/me\x07");
-    try std.testing.expectEqualStrings("file://some-remote-box/home/me", session.directory.uri);
-    try std.testing.expectEqualStrings("", session.directory.local_path);
+    try std.testing.expectEqualStrings("file://some-remote-box/home/me", session.metadata.directory_uri);
+    try std.testing.expectEqualStrings("", session.metadata.local_directory);
 }
 
 test "invalid reports and terminal reset preserve the last usable directory metadata" {
@@ -99,8 +100,8 @@ test "invalid reports and terminal reset preserve the last usable directory meta
 
     session.stream.nextSlice("\x1b]7;file://localhost/tmp/known\x07");
     session.stream.nextSlice("\x1b]7;http://localhost/not-a-directory\x07\x1bc");
-    try std.testing.expectEqualStrings("file://localhost/tmp/known", session.directory.uri);
-    try std.testing.expectEqualStrings("/tmp/known", session.directory.local_path);
+    try std.testing.expectEqualStrings("file://localhost/tmp/known", session.metadata.directory_uri);
+    try std.testing.expectEqualStrings("/tmp/known", session.metadata.local_directory);
     try std.testing.expect(session.term.getPwd() == null);
     const restored = try session.snapshot();
     defer alloc.free(restored);
