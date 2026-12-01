@@ -1,16 +1,29 @@
+//! Handles OSC 7 working-directory reports for zmx. It updates the directory
+//! used for session listings and new sessions, and replays the reported
+//! directory on reconnect and in VT history.
+//!
+//! OSC 7 identifies a directory with a URI such as `file://host/path`.
+//! zmx keeps the host for display, but only opens directories on this machine.
+//!
+//! https://ghostty.org/docs/vt/osc/7
 const std = @import("std");
 const testing = std.testing;
 const ghostty = @import("ghostty-vt");
 const api = @import("../capabilities.zig");
+const SessionMetadata = @import("../session_metadata.zig");
 const Self = @This();
 
-directory: *Directory,
+metadata: *SessionMetadata,
+
+pub fn initMetadata(metadata: *SessionMetadata, initial_directory: ?[]const u8) void {
+    updateMetadata(metadata, initial_directory);
+}
 
 pub fn deinit(_: *Self, _: std.mem.Allocator) void {}
 
 pub fn observe(self: *Self, _: std.mem.Allocator, event: api.Event, _: *api.Reply) void {
     switch (event) {
-        .pwd_changed => |term| self.directory.update(term.getPwd()),
+        .pwd_changed => |term| updateMetadata(self.metadata, term.getPwd()),
         else => {},
     }
 }
@@ -26,43 +39,33 @@ pub fn writeHistory(term: *const ghostty.Terminal, writer: *std.Io.Writer) !void
     try writer.print("\x1b]7;{s}\x1b\\", .{pwd});
 }
 
-/// Keep this value at a stable address after update; its slices point into its buffers.
-pub const Directory = struct {
-    uri: []const u8 = "",
-    /// Empty when the reported directory is on another machine.
-    local_path: []const u8 = "",
-    uri_buf: [std.fs.max_path_bytes]u8 = undefined,
-    path_buf: [std.fs.max_path_bytes]u8 = undefined,
+fn updateMetadata(metadata: *SessionMetadata, reported: ?[]const u8) void {
+    const value = reported orelse return;
+    if (value.len != 0 and std.mem.eql(u8, metadata.directory_uri, value)) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const hostname = std.posix.gethostname(&host_buf) catch "";
+    const cwd = parseOsc7Cwd(&buf, value, hostname) orelse {
+        std.log.warn("ignoring unusable cwd={s}", .{value});
+        return;
+    };
 
-    /// Copy a reported URI or local absolute path.
-    pub fn update(self: *Directory, reported: ?[]const u8) void {
-        const value = reported orelse return;
-        if (value.len != 0 and std.mem.eql(u8, self.uri, value)) return;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-        const hostname = std.posix.gethostname(&host_buf) catch "";
-        const cwd = parseOsc7Cwd(&buf, value, hostname) orelse {
-            std.log.warn("ignoring unusable cwd={s}", .{value});
-            return;
-        };
+    metadata.directory_uri = if (std.fs.path.isAbsolute(value))
+        toOsc7Cwd(&metadata.directory_uri_buf, value, hostname) orelse return
+    else blk: {
+        if (value.len > metadata.directory_uri_buf.len) return;
+        @memcpy(metadata.directory_uri_buf[0..value.len], value);
+        break :blk metadata.directory_uri_buf[0..value.len];
+    };
 
-        self.uri = if (std.fs.path.isAbsolute(value))
-            toOsc7Cwd(&self.uri_buf, value, hostname) orelse return
-        else blk: {
-            if (value.len > self.uri_buf.len) return;
-            @memcpy(self.uri_buf[0..value.len], value);
-            break :blk self.uri_buf[0..value.len];
-        };
-
-        if (cwd.is_local and cwd.path.len <= self.path_buf.len) {
-            @memcpy(self.path_buf[0..cwd.path.len], cwd.path);
-            self.local_path = self.path_buf[0..cwd.path.len];
-        } else {
-            self.local_path = "";
-        }
-        std.log.info("set cwd={s} path={s}", .{ self.uri, self.local_path });
+    if (cwd.is_local and cwd.path.len <= metadata.local_directory_buf.len) {
+        @memcpy(metadata.local_directory_buf[0..cwd.path.len], cwd.path);
+        metadata.local_directory = metadata.local_directory_buf[0..cwd.path.len];
+    } else {
+        metadata.local_directory = "";
     }
-};
+    std.log.info("set cwd={s} path={s}", .{ metadata.directory_uri, metadata.local_directory });
+}
 
 const Cwd = struct {
     path: []const u8,
