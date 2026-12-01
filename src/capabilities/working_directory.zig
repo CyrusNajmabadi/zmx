@@ -1,3 +1,11 @@
+//! Handles OSC 7 working-directory reports for zmx. It updates the directory
+//! used for session listings and new sessions, and replays the reported
+//! directory on reconnect and in VT history.
+//!
+//! OSC 7 identifies a directory with a URI such as `file://host/path`.
+//! zmx keeps the host for display, but only opens directories on this machine.
+//!
+//! https://ghostty.org/docs/vt/osc/7
 const std = @import("std");
 const testing = std.testing;
 const ghostty = @import("ghostty-vt");
