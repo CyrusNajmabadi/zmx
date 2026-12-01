@@ -5,6 +5,7 @@ const alloc = std.testing.allocator;
 
 pub const Session = struct {
     term: ghostty.Terminal = undefined,
+    directory: capabilities.Directory = .{},
     host: capabilities.Session = undefined,
     stream: capabilities.Stream = undefined,
     attached: bool = false,
@@ -12,7 +13,7 @@ pub const Session = struct {
 
     pub fn init(self: *Session) !void {
         self.term = try ghostty.Terminal.init(std.testing.io, alloc, .{ .cols = 80, .rows = 24 });
-        self.host = capabilities.Session.init(alloc);
+        self.host = capabilities.Session.init(alloc, &self.directory);
         self.stream = capabilities.initStream(&self.term, &self.host, .{
             .context = self,
             .isAttached = isAttached,

@@ -1,14 +1,18 @@
 const std = @import("std");
 const ghostty = @import("ghostty-vt");
 const Allocator = std.mem.Allocator;
+const WorkingDirectory = @import("capabilities/working_directory.zig");
+pub const Directory = WorkingDirectory.Directory;
 
 // Every daemon runs these handlers in field order.
-const States = struct {};
+const States = struct { working_directory: WorkingDirectory };
 
-/// Event bytes are borrowed until 'observe' returns.
+/// Event data is borrowed until 'observe' returns.
 pub const Event = union(enum) {
     action: ghostty.StreamAction,
     semantic_prompt: ghostty.SemanticPrompt,
+    /// Ghostty has already stored the new directory when this is delivered.
+    pwd_changed: *const ghostty.Terminal,
 };
 
 /// Only one handler may reply, and only while detached.
@@ -40,10 +44,10 @@ pub const Output = struct {
 
 pub const Session = struct {
     alloc: Allocator,
-    states: States = .{},
+    states: States,
 
-    pub fn init(alloc: Allocator) Session {
-        return .{ .alloc = alloc };
+    pub fn init(alloc: Allocator, directory: *Directory) Session {
+        return .{ .alloc = alloc, .states = .{ .working_directory = .{ .directory = directory } } };
     }
 
     pub fn deinit(self: *Session) void {
@@ -102,6 +106,11 @@ const Handler = struct {
         observe(&self.session.states, self.session.alloc, .{ .semantic_prompt = event }, self.replies);
     }
 
+    fn pwdChanged(terminal: *ghostty.TerminalStream.Handler) void {
+        const self: *Handler = @fieldParentPtr("terminal", terminal);
+        observe(&self.session.states, self.session.alloc, .{ .pwd_changed = terminal.terminal }, self.replies);
+    }
+
     pub fn deinit(self: *Handler) void {
         self.terminal.deinit();
     }
@@ -113,11 +122,19 @@ pub const Stream = ghostty.Stream(Handler);
 pub fn initStream(term: *ghostty.Terminal, session: *Session, replies: Replies) Stream {
     var terminal = term.vtHandler();
     terminal.effects.semantic_prompt = Handler.semanticPrompt;
+    terminal.effects.pwd_changed = Handler.pwdChanged;
     return .init(.{
         .allocator = session.alloc,
         .handler = .{ .terminal = terminal, .session = session, .replies = replies },
         .continuation_max_bytes = 4096,
     });
+}
+
+/// Write capability information included in VT history.
+pub fn writeHistory(term: *const ghostty.Terminal, writer: *std.Io.Writer) !void {
+    inline for (@typeInfo(States).@"struct".field_types) |T| {
+        if (@hasDecl(T, "writeHistory")) try T.writeHistory(term, writer);
+    }
 }
 
 pub fn restore(stream: *Stream, output: Output) void {
@@ -212,4 +229,5 @@ test "a failed handler restore preserves queued output and later snapshots" {
 
 test {
     _ = @import("capabilities/test.zig");
+    _ = @import("capabilities/working_directory_test.zig");
 }
